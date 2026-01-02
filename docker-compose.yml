@@ -1,0 +1,127 @@
+services:
+  # Redis for BullMQ queue and Distributed Lock (Redlock)
+  redis:
+    image: redis:7-alpine
+    container_name: birthday-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - birthday-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  # PostgreSQL database
+  db:
+    image: postgres:16-alpine
+    container_name: birthday-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-birthday_app}
+      POSTGRES_USER: ${POSTGRES_USER:-birthday_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-birthday_password}
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - birthday-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-birthday_user} -d ${POSTGRES_DB:-birthday_app}"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  # Scheduler (Producer) - Queue jobs to BullMQ
+  scheduler:
+    build: .
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=${NODE_ENV:-production}
+      - PORT=${PORT:-3000}
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - EMAIL_SERVICE_URL=${EMAIL_SERVICE_URL}
+      - APP_MODE=scheduler
+      - BIRTHDAY_HOUR=${BIRTHDAY_HOUR:-9}
+    networks:
+      - birthday-network
+    restart: unless-stopped
+
+  # API Service - Handles HTTP requests and queues birthday jobs
+  api:
+    build: .
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=${NODE_ENV:-production}
+      - PORT=${PORT:-3000}
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - EMAIL_SERVICE_URL=${EMAIL_SERVICE_URL}
+      - APP_MODE=api
+      - BIRTHDAY_HOUR=${BIRTHDAY_HOUR:-9}
+    ports:
+      - "${API_PORT:-3000}:${PORT:-3000}"
+    networks:
+      - birthday-network
+    restart: unless-stopped
+
+  # Worker (Consumer) - Process jobs from BullMQ
+  worker:
+    build: .
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=${NODE_ENV:-production}
+      - PORT=${PORT:-3000}
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - EMAIL_SERVICE_URL=${EMAIL_SERVICE_URL}
+      - APP_MODE=worker
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-5}
+    networks:
+      - birthday-network
+    restart: unless-stopped
+
+  migrations:
+    build: .
+    container_name: birthday-migrations
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+    networks:
+      - birthday-network
+    working_dir: /app
+    command: sh -c "npx drizzle-kit migrate --config drizzle.config.ts && node dist/db/seed.js"
+    restart: "no"
+
+volumes:
+  redis_data:
+  postgres_data:
+
+networks:
+  birthday-network:
+    driver: bridge
